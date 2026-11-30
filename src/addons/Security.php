@@ -13,7 +13,7 @@ use think\Exception;
  *   1. 传输层：强制 TLS 证书校验（系统 CA 或自定义 CA）与可选 SPKI 证书固定，限制自动重定向；
  *   2. 包完整性：解压与实例化前强制校验包结构、名称、zip-slip，并基于本地公钥验签
  *      或官方 API 的 /addon/valid 做 md5 验证；
- *   3. 落地执行：install.sql 受控迁移白名单，禁止 public/ 目录可执行脚本复制到站点根。
+ *   3. 落地执行：禁止 public/ 目录可执行脚本复制到站点根。
  *
  * 签名支持两种形态：
  *   - 清单签名（推荐）：对 addon-manifest-v1 清单文本签名，清单内绑定 name/version/sha256/有效期/keyid，
@@ -653,57 +653,6 @@ class Security
             }
         }
         return true;
-    }
-
-    /**
-     * install.sql / upgrade.sql 受控迁移白名单。
-     *
-     * @param string $sql
-     * @return bool
-     * @throws Exception
-     */
-    public static function assertSafeSql($sql)
-    {
-        // 去掉块注释与行注释后判断（# 仅按“行首注释”处理，避免误伤字符串中的 #）
-        $clean = preg_replace('/\/\*.*?\*\//s', '', (string)$sql);
-        $clean = preg_replace('/^[ \t]*#[^\n]*$/m', '', $clean);
-        $clean = trim(preg_replace('/^\s*--.*$/m', '', $clean));
-        if ($clean === '') {
-            return true;
-        }
-        $oneLine = preg_replace('/\s+/', ' ', $clean);
-
-        // DDL/DML + 事务控制 + 会话内动态 SQL（SET @var / PREPARE / EXECUTE / DEALLOCATE）
-        $allowed = '/^(CREATE\s+(?:TABLE|(?:UNIQUE\s+)?INDEX)|INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+INTO|UPDATE\b|'
-            . 'DELETE\s+FROM|ALTER\s+TABLE|DROP\s+(?:TABLE\s+IF\s+EXISTS|INDEX)|'
-            . 'SET\b|START\s+TRANSACTION\b|BEGIN\b|COMMIT\b|ROLLBACK\b|'
-            . 'PREPARE\b|EXECUTE\b|DEALLOCATE\b)/i';
-        if (!preg_match($allowed, $oneLine)) {
-            throw new Exception(__('Unsafe SQL statement in addon install script: %s', self::sqlPreview($oneLine)));
-        }
-
-        // 危险构造：文件读写、权限/账号变更、全局与会话变量篡改、存储过程与触发器、系统库直读。
-        // 注意：动态 SQL 的字符串字面量同样落在 $oneLine 中，因此 'DROP DATABASE' 之类仍会被此规则拦下。
-        $blocked = '/\b(INTO\s+(?:OUT|DUMP)FILE|LOAD\s+DATA\s+LOCAL\s+INFILE|GRANT\b|REVOKE\b|CALL\b|'
-            . 'SET\s+(?:GLOBAL|SESSION|@@)|CREATE\s+(?:TRIGGER|FUNCTION|PROCEDURE|VIEW|DATABASE|USER)|'
-            . 'DROP\s+(?:DATABASE|USER|TRIGGER|FUNCTION|PROCEDURE|VIEW)|mysql\.)/i';
-        if (preg_match($blocked, $oneLine, $m)) {
-            throw new Exception(__('Unsafe SQL statement in addon install script (%s): %s', trim($m[0]), self::sqlPreview($oneLine)));
-        }
-        return true;
-    }
-
-    /**
-     * 截取语句头部，便于定位被拦截的迁移语句。
-     *
-     * @param string $sql
-     * @param int    $length
-     * @return string
-     */
-    private static function sqlPreview($sql, $length = 120)
-    {
-        $sql = preg_replace('/\s+/', ' ', trim((string)$sql));
-        return mb_strlen($sql) > $length ? mb_substr($sql, 0, $length) . '...' : $sql;
     }
 
     /**

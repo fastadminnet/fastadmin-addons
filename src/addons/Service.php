@@ -426,8 +426,6 @@ class Service
                 if (substr(trim($line), -1, 1) == ';' || preg_match('/;\s*#.*$/', $line)) {
                     $templine = str_ireplace('__PREFIX__', config('database.prefix'), $templine);
                     $templine = str_ireplace('INSERT INTO ', 'INSERT IGNORE INTO ', $templine);
-                    // [SECURITY] 仅执行受控的迁移语句，阻断文件/权限/存储过程等危险构造
-                    Security::assertSafeSql($templine);
                     try {
                         Db::getPdo()->exec($templine);
                     } catch (\PDOException $e) {
