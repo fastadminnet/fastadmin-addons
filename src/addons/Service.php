@@ -74,6 +74,7 @@ class Service
         $signature = '';
         $keyid = '';
         $manifest = '';
+        self::debugLog('开始下载插件包', ['name' => $name, 'tmpFile' => $tmpFile]);
         try {
             $client = self::getClient();
             Security::resetHopHeaders();
@@ -100,6 +101,7 @@ class Service
                     $manifest = (string)($json['data']['manifest'] ?? $manifest);
                 } else {
                     //下载返回错误，抛出异常
+                    self::debugLog('服务端返回下载错误', ['name' => $name, 'code' => $json['code'] ?? 0, 'msg' => $json['msg'] ?? '', 'data' => $json['data'] ?? ''], 'error');
                     throw new AddonException($json['msg'] ?? '', $json['code'] ?? 0, $json['data'] ?? '');
                 }
             }
@@ -122,6 +124,7 @@ class Service
             $keyid = $keyid !== '' ? $keyid : (string)($hop['keyid'] ?? '');
             $manifest = $manifest !== '' ? $manifest : (string)($hop['manifest'] ?? '');
         } catch (TransferException $e) {
+            self::debugLog('下载插件包网络请求失败', ['name' => $name, 'error' => $e->getMessage()], 'error');
             throw new Exception("Addon package download failed");
         }
 
@@ -129,15 +132,22 @@ class Service
             fwrite($write, $content);
             fclose($write);
         } else {
+            self::debugLog('临时文件写入失败', ['name' => $name, 'tmpFile' => $tmpFile], 'error');
             throw new Exception("No permission to write temporary files");
         }
 
         // [SECURITY] 解压与实例化之前强制校验插件包完整性/真实性
         // 服务端返回 keyid + base64(清单) 时组装为签名信封，交由 verifyManifest() 做密钥选择与清单约束校验
         $envelope = Security::buildEnvelopeEncoded($signature, $keyid, $manifest);
-        Security::verifyPackage($tmpFile, $name, $envelope, $extend);
+        try {
+            Security::verifyPackage($tmpFile, $name, $envelope, $extend);
+        } catch (Exception $e) {
+            self::debugLog('插件包验签失败', ['name' => $name, 'error' => $e->getMessage(), 'signed' => $signature !== '' ? 1 : 0, 'keyid' => $keyid], 'error');
+            throw $e;
+        }
         // 签名不落盘：校验通过后仅在当前请求内登记，供 install()/upgrade() 的二次校验复用
         Security::registerSignature($tmpFile, $envelope);
+        self::debugLog('插件包下载与验签完成', ['name' => $name, 'bytes' => strlen($content), 'signed' => $signature !== '' ? 1 : 0, 'keyid' => $keyid]);
         return $tmpFile;
     }
 
@@ -163,6 +173,7 @@ class Service
             $zip->openFile($file);
         } catch (ZipException $e) {
             $zip->close();
+            self::debugLog('压缩包打开失败', ['name' => $name, 'file' => $file, 'error' => $e->getMessage()], 'error');
             throw new Exception('Unable to open the zip file');
         }
 
@@ -178,6 +189,7 @@ class Service
         try {
             $zip->extractTo($dir);
         } catch (ZipException $e) {
+            self::debugLog('压缩包解压失败', ['name' => $name, 'file' => $file, 'dir' => $dir, 'error' => $e->getMessage()], 'error');
             throw new Exception('Unable to extract the file');
         } finally {
             $zip->close();
@@ -194,12 +206,14 @@ class Service
     public static function local($file, $extend = [], $force = false)
     {
         $addonsTempDir = self::getAddonsBackupDir();
+        self::debugLog('开始本地安装', ['file' => is_object($file) ? $file->getPathname() : '']);
         if (!$file || !$file instanceof \think\File) {
             throw new Exception('No file upload or server upload limit exceeded');
         }
         $uploadFile = $file->rule('uniqid')->validate(['size' => 102400000, 'ext' => 'zip,fastaddon'])->move($addonsTempDir);
         if (!$uploadFile) {
             // 上传失败获取错误信息
+            self::debugLog('本地上传保存失败', ['error' => $file->getError()], 'error');
             throw new Exception(__($file->getError()));
         }
         $tmpFile = $addonsTempDir . $uploadFile->getSaveName();
@@ -213,6 +227,7 @@ class Service
                 $zip->openFile($tmpFile);
             } catch (ZipException $e) {
                 @unlink($tmpFile);
+                self::debugLog('本地压缩包打开失败', ['tmpFile' => $tmpFile, 'error' => $e->getMessage()], 'error');
                 throw new Exception('Unable to open the zip file');
             }
 
@@ -244,6 +259,7 @@ class Service
 
             $extend['oldversion'] = $oldversion;
             $extend['version'] = $config['version'] ?? '';
+            self::debugLog('本地包信息解析完成', ['name' => $name, 'version' => $extend['version'], 'oldversion' => $oldversion, 'size' => filesize($tmpFile)]);
 
             // 追加MD5和Data数据
             $extend['md5'] = md5_file($tmpFile);
@@ -264,6 +280,7 @@ class Service
             // 验证通过后服务端在 data 段回传本包签名（manifest 恒为 base64），客户端据此完成强制验签
             $validData = [];
             Service::valid($params, $validData);
+            self::debugLog('服务端校验通过', ['name' => $name, 'signed' => !empty($validData['signature']) ? 1 : 0, 'keyid' => $validData['keyid'] ?? '']);
             $envelope = Security::buildEnvelopeEncoded(
                 (string)($validData['signature'] ?? ''),
                 (string)($validData['keyid'] ?? ''),
@@ -285,8 +302,10 @@ class Service
             }
 
         } catch (AddonException $e) {
+            self::debugLog('本地安装失败', ['error' => $e->getMessage(), 'code' => $e->getCode(), 'data' => $e->getData()], 'error');
             throw new AddonException($e->getMessage(), $e->getCode(), $e->getData());
         } catch (Exception $e) {
+            self::debugLog('本地安装失败', ['error' => $e->getMessage()], 'error');
             throw new Exception(__($e->getMessage()));
         } finally {
             $zip->close();
@@ -429,7 +448,8 @@ class Service
                     try {
                         Db::getPdo()->exec($templine);
                     } catch (\PDOException $e) {
-                        //$e->getMessage();
+                        // [DEBUG] 语句级错误默认静默（保证部分插件 SQL 可重入），调试模式下记录明细
+                        self::debugLog('SQL 导入语句执行失败', ['name' => $name, 'file' => $fileName, 'error' => $e->getMessage(), 'sql' => trim(preg_replace('/\s+/', ' ', $templine))], 'error');
                     }
                     $templine = '';
                 }
@@ -503,6 +523,35 @@ EOD;
     }
 
     /**
+     * 插件调试日志
+     *
+     * config('addons.debug') 开启时，把安装/升级/卸载过程中的关键步骤与异常明细
+     * 写入系统日志（runtime/log），用于排查插件安装失败的具体原因；
+     * 未开启时直接返回，不产生任何日志开销。
+     *
+     * @param string $message 日志内容
+     * @param array  $context 附加上下文（关联数组，JSON 编码后追加在消息后）
+     * @param string $level   日志级别，异常明细用 error，过程节点用 notice
+     * @return void
+     */
+    protected static function debugLog($message, $context = [], $level = 'notice')
+    {
+        if (!config('addons.debug')) {
+            return;
+        }
+        $contextText = '';
+        if ($context) {
+            $json = json_encode($context, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            $contextText = $json === false ? '' : ' ' . $json;
+        }
+        try {
+            Log::record('[addon] ' . $message . $contextText, $level);
+        } catch (\Exception $e) {
+            // 日志组件异常时不阻断业务流程
+        }
+    }
+
+    /**
      * 安装插件
      *
      * @param string  $name    插件名称
@@ -519,6 +568,7 @@ EOD;
             throw new Exception('Addon already exists');
         }
 
+        self::debugLog('开始安装插件', ['name' => $name, 'force' => $force, 'tmpFile' => $tmpFile]);
         $extend = self::addEnvironmentParams($extend);
 
         // 远程下载插件
@@ -526,7 +576,12 @@ EOD;
 
         // [SECURITY] 解压/实例化之前强制验包（本地安装包同样覆盖）
         // 远程安装复用 download() 在内存中登记的签名；本地安装包无签名，由 local_endorsed 兜底
-        Security::verifyPackage($tmpFile, $name, '', $extend);
+        try {
+            Security::verifyPackage($tmpFile, $name, '', $extend);
+        } catch (Exception $e) {
+            self::debugLog('插件包验签失败', ['name' => $name, 'error' => $e->getMessage()], 'error');
+            throw $e;
+        }
 
         $addonDir = self::getAddonDir($name);
 
@@ -541,9 +596,11 @@ EOD;
                 Service::noconflict($name);
             }
         } catch (AddonException $e) {
+            self::debugLog('插件解压或完整性检查失败', ['name' => $name, 'error' => $e->getMessage(), 'code' => $e->getCode(), 'data' => $e->getData()], 'error');
             @rmdirs($addonDir);
             throw new AddonException($e->getMessage(), $e->getCode(), $e->getData());
         } catch (Exception $e) {
+            self::debugLog('插件解压或完整性检查失败', ['name' => $name, 'error' => $e->getMessage()], 'error');
             @rmdirs($addonDir);
             throw new Exception($e->getMessage());
         } finally {
@@ -569,6 +626,7 @@ EOD;
             }
             Db::commit();
         } catch (Exception $e) {
+            self::debugLog('插件安装脚本执行失败', ['name' => $name, 'error' => $e->getMessage()], 'error');
             @rmdirs($addonDir);
             Db::rollback();
             throw new Exception($e->getMessage());
@@ -583,6 +641,7 @@ EOD;
         $info['config'] = get_addon_config($name) ? 1 : 0;
         $info['bootstrap'] = is_file(Service::getBootstrapFile($name));
         $info['testdata'] = is_file(Service::getTestdataFile($name));
+        self::debugLog('插件安装完成', ['name' => $name, 'version' => $info['version'] ?? '']);
         return $info;
     }
 
@@ -621,6 +680,7 @@ EOD;
         if (!$name || !is_dir(ADDON_PATH . $name)) {
             throw new Exception('Addon not exists');
         }
+        self::debugLog('开始卸载插件', ['name' => $name, 'force' => $force]);
 
         if (!$force) {
             Service::noconflict($name);
@@ -642,6 +702,7 @@ EOD;
                 $addon->uninstall();
             }
         } catch (Exception $e) {
+            self::debugLog('插件卸载脚本执行失败', ['name' => $name, 'error' => $e->getMessage()], 'error');
             throw new Exception($e->getMessage());
         }
 
@@ -874,6 +935,7 @@ EOD;
         if (!empty($info['state'])) {
             throw new Exception(__('Please disable addon first'));
         }
+        self::debugLog('开始升级插件', ['name' => $name, 'oldversion' => $info['version'] ?? '', 'tmpFile' => $tmpFile ?: '']);
         $config = get_addon_config($name);
         if ($config) {
             //备份配置
@@ -894,7 +956,12 @@ EOD;
 
         // [SECURITY] 解压/动态生成升级类之前强制验包
         // 远程升级复用 download() 在内存中登记的签名；本地升级包无签名，由 local_endorsed 兜底
-        Security::verifyPackage($tmpFile, $name, '', $extend);
+        try {
+            Security::verifyPackage($tmpFile, $name, '', $extend);
+        } catch (Exception $e) {
+            self::debugLog('插件包验签失败', ['name' => $name, 'error' => $e->getMessage()], 'error');
+            throw $e;
+        }
 
         // 备份插件文件
         Service::backup($name);
@@ -911,6 +978,7 @@ EOD;
             // 解压插件
             Service::unzip($name, $tmpFile);
         } catch (Exception $e) {
+            self::debugLog('插件解压失败', ['name' => $name, 'error' => $e->getMessage()], 'error');
             throw new Exception($e->getMessage());
         } finally {
             // 移除临时文件
@@ -963,6 +1031,7 @@ EOD;
             //移除临时文件
             @unlink($destFile);
         } catch (Exception $e) {
+            self::debugLog('插件升级脚本执行失败', ['name' => $name, 'error' => $e->getMessage()], 'error');
             throw new Exception($e->getMessage());
         }
 
@@ -979,6 +1048,7 @@ EOD;
 
         $info['config'] = get_addon_config($name) ? 1 : 0;
         $info['bootstrap'] = is_file(Service::getBootstrapFile($name));
+        self::debugLog('插件升级完成', ['name' => $name, 'version' => $info['version'] ?? '']);
         return $info;
     }
 
@@ -1270,8 +1340,10 @@ EOD;
             $content = $body->getContents();
             $json = (array)json_decode($content, true);
         } catch (TransferException $e) {
+            self::debugLog('接口请求网络错误', ['url' => $url, 'error' => $e->getMessage()], 'error');
             throw new Exception(__('Network error'));
         } catch (\Exception $e) {
+            self::debugLog('接口请求返回数据异常', ['url' => $url, 'error' => $e->getMessage()], 'error');
             throw new Exception(__('Unknown data format'));
         }
         return $json;
